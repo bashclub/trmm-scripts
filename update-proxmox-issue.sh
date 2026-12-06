@@ -4,6 +4,55 @@
 # Default: dark mode, /etc/motd ONLY (no pre-login disclosure)
 # Themes: --norton (blue), --paradroid (light gray), --mono (ASCII)
 # Other options: --issue --no-issue --no-motd
+#
+# WHAT IT DOES
+#   Renders a Proxmox VE status banner (host, kernel, pending APT updates read
+#   from the local cache, last vzdump, RAM/load, NICs, IPs, guests, datastores,
+#   ZFS, cluster, Ceph, multipath, UPS/NUT, Checkmk spool checks, SMART and
+#   endurance estimate) and writes it atomically to /etc/motd, and to /etc/issue
+#   only when --issue is given. It is read-only on the system: it never runs
+#   'apt update', installs nothing, and opens no network connection. The only
+#   files it writes are the chosen targets. One housekeeping side effect: it
+#   prunes EXPIRED files from the Checkmk spool dir (/var/lib/check_mk_agent/
+#   spool) following that agent's max-age filename convention.
+#
+# USAGE
+#   update-proxmox-issue.sh [--mono|--norton|--paradroid] [--issue|--no-issue] [--no-motd]
+#   Run as root. On an internet-facing node keep the default (/etc/motd only):
+#   --issue writes the pre-login banner, which discloses host details before
+#   authentication.
+#
+# INSTALL (schedule it, do not run it at login time)
+#   It shells out to smartctl, ethtool, pvesh and ceph, so a cold run can take
+#   several seconds. Do NOT drop it in /etc/update-motd.d, that would delay
+#   every login. Schedule it instead, for example with systemd:
+#
+#     install -m 0755 update-proxmox-issue.sh /usr/local/sbin/
+#     cat >/etc/systemd/system/proxmox-banner.service <<'UNIT'
+#     [Unit]
+#     Description=Generate the Proxmox VE login banner (/etc/motd)
+#     [Service]
+#     Type=oneshot
+#     ExecStart=/usr/local/sbin/update-proxmox-issue.sh
+#     UNIT
+#     cat >/etc/systemd/system/proxmox-banner.timer <<'UNIT'
+#     [Unit]
+#     Description=Refresh the Proxmox VE login banner
+#     [Timer]
+#     OnBootSec=1min
+#     OnUnitActiveSec=15min
+#     Persistent=true
+#     [Install]
+#     WantedBy=timers.target
+#     UNIT
+#     systemctl daemon-reload
+#     systemctl enable --now proxmox-banner.timer
+#
+#   Or, instead of the timer, from cron for periodic updating (redirect the
+#   output so cron does not mail it), for example every 15 minutes:
+#
+#     */15 * * * * root /usr/local/sbin/update-proxmox-issue.sh >/dev/null 2>&1
+#
 # Checkmk spool: show individual check name and age, never delete files
 set -euo pipefail
 if (( EUID != 0 )); then
