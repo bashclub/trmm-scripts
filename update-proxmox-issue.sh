@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Proxmox VE Login Banner - revision 2026-10-25-r3
+# Proxmox VE Login Banner - revision 2026-12-06-r4
 # NICs: two columns; load: 80/90 percent of cores; VMs: 3, LXCs: 2 columns
 # Default: dark mode, /etc/motd ONLY (no pre-login disclosure)
 # Themes: --norton (blue), --paradroid (light gray), --mono (ASCII)
 # Other options: --issue --no-issue --no-motd
+# Checkmk spool: show individual check name and age, never delete files
 set -euo pipefail
 if (( EUID != 0 )); then
     printf 'Bitte als root ausfuehren.\n' >&2
@@ -446,10 +447,16 @@ def lxc_hostname_fqdn(ctid, fallback):
     try:
         with open(filename, encoding='utf-8', errors='replace') as config:
             for line in config:
+                # Snapshot-Sections ([snapshot-name]) and their settings
+                # must never override the current LXC configuration.
+                if not line.strip() or line.lstrip().startswith('['):
+                    break
                 if line.startswith('hostname:'):
                     hostname = line.partition(':')[2].strip() or hostname
                 elif line.startswith('searchdomain:'):
-                    domain = line.partition(':')[2].strip().split()[0]
+                    domains = line.partition(':')[2].split()
+                    if domains:
+                        domain = domains[0]
     except OSError:
         return hostname
     if hostname and '.' not in hostname and domain:
@@ -708,30 +715,30 @@ if shutil.which('upsc'):
 else:
     ups_lines = [('NUT nicht installiert', 'yellow')]
 
-# Checkmk spool local-check summary.
-# Checkmk interprets a leading integer in the filename as maximum age in
-# seconds since last modification (mtime), NOT the filesystem birth time.
-# Files past that deadline are ignored by the agent and deleted here.
-# Only ordinary regular files are removed; dotfiles and symlinks are ignored.
-def checkmk_local_summary(folder='/var/lib/check_mk_agent/spool'):
+# Checkmk Spool-Dateien: detaillierte MOTD-Anzeige und interne Check-Statistik.
+# Bei Dateinamen mit Zahlenpraefix (z.B. 90000_checkpbs) entspricht
+# die Zahl dem maximalen Alter in Sekunden seit der letzten Aenderung (mtime).
+# Abgelaufene Dateien werden IGNORIERT, aber NIEMALS geloescht/geaendert.
+# Versteckte Dateien, Symlinks und andere Nicht-Dateien werden ignoriert.
+def checkmk_spool_report(folder='/var/lib/check_mk_agent/spool'):
     import stat
     import time
 
     if not os.path.isdir(folder):
-        return 0, 0, 0, 'Spool-Verzeichnis fehlt', 'yellow'
+        return (0, 0, 0, 'Spool-Verzeichnis fehlt', 'orange', [])
 
-    total, good, file_errors, deletion_errors = 0, 0, 0, 0
+    total, good, file_errors = 0, 0, 0
+    details = []
     now = time.time()
-
     try:
         with os.scandir(folder) as entries:
             files = sorted(
-                (entry.name for entry in entries
-                 if not entry.name.startswith('.')
-                 and entry.is_file(follow_symlinks=False))
+                entry.name for entry in entries
+                if not entry.name.startswith('.')
+                and entry.is_file(follow_symlinks=False)
             )
     except OSError:
-        return 0, 0, 0, 'Spool-Verzeichnis nicht lesbar', 'red'
+        return (0, 0, 0, 'Spool-Verzeichnis nicht lesbar', 'red', [])
 
     for basename in files:
         filename = os.path.join(folder, basename)
@@ -740,39 +747,31 @@ def checkmk_local_summary(folder='/var/lib/check_mk_agent/spool'):
             if not stat.S_ISREG(metadata.st_mode):
                 continue
 
-            # The Checkmk agent extracts the initial digits, e.g.:
-            #   90000_backup          -> valid for 90000 seconds
-            #   3900_hourly           -> valid for 3900 seconds
-            #   backup                -> no expiration
-            match = re.match(r'^(\d+)', basename)
-            if match:
-                max_age = int(match.group(1))
-                if now - metadata.st_mtime > max_age:
-                    # Avoid deleting files modified/replaced since the scan.
-                    latest = os.stat(filename, follow_symlinks=False)
-                    if not stat.S_ISREG(latest.st_mode):
-                        continue
-                    if (latest.st_ino != metadata.st_ino
-                            or latest.st_dev != metadata.st_dev
-                            or latest.st_mtime_ns != metadata.st_mtime_ns
-                            or time.time() - latest.st_mtime <= max_age):
-                        continue
-                    try:
-                        os.unlink(filename)
-                    except OSError:
-                        deletion_errors += 1
-                    # Expired checks are never counted, even if deletion fails.
-                    continue
+            age_seconds = max(0, int(now - metadata.st_mtime))
+            days, hours = divmod(age_seconds, 86400)
+            hours //= 3600
+            display_name = re.sub(r'^\d+_', '', basename)
+            if ':' in display_name:
+                display_name = display_name.rsplit(':', 1)[1]
+            if display_name == 'checkpbs':
+                display_name = 'PBS-Check'
+            if not display_name:
+                display_name = basename
 
-            with open(filename, 'r', encoding='utf-8-sig',
-                      errors='replace') as file:
+            match = re.match(r'^(\d+)', basename)
+            expired = bool(match and age_seconds > int(match.group(1)))
+            # Abgelaufene Dateien sind weiterhin sichtbar (rot), werden
+            # aber nicht als aktive lokale Checks gewertet.
+            details.append((display_name, f'{days}d {hours:02d}h', expired))
+            if expired:
+                continue
+
+            with open(filename, 'r', encoding='utf-8-sig', errors='replace') as file:
                 first = file.readline().strip()
                 if not re.fullmatch(r'<<<local(?::[^>]*)?>>>', first):
                     continue
                 in_local = True
                 for raw in file:
-                    # Bei der Statuspruefung gilt exakt der Zeilenanfang:
-                    # Nur '0 ' in Spalte 1 ist OK; ' 0 ' ist NICHT OK.
                     line = raw.rstrip('\r\n')
                     stripped = line.strip()
                     if not stripped or stripped.startswith('#'):
@@ -785,27 +784,23 @@ def checkmk_local_summary(folder='/var/lib/check_mk_agent/spool'):
                     if not in_local:
                         continue
                     total += 1
+                    # Nur '0 ' am tatsaechlichen Zeilenanfang ist OK.
                     if line.startswith('0 '):
                         good += 1
-
         except OSError:
             file_errors += 1
 
     failed = total - good
-    if total == 0 and not (file_errors or deletion_errors):
-        return total, good, failed, 'Keine lokalen Spool-Checks', 'yellow'
-
-    result = f'{good}/{total} checks OK'
+    summary = f'{good}/{total} checks OK' if total else 'Keine lokalen Spool-Checks'
     if file_errors:
-        result += f' | {file_errors} Datei(en) nicht lesbar'
-    if deletion_errors:
-        result += f' | {deletion_errors} veraltete Datei(en) nicht loeschbar'
+        summary += f' | {file_errors} Datei(en) nicht lesbar'
+    color = ('red' if failed >= 2 or file_errors
+             else 'orange' if failed == 1 or not total else 'green')
+    return total, good, failed, summary, color, details
 
-    color = ('red' if failed >= 2 or file_errors or deletion_errors
-             else 'orange' if failed == 1 else 'green')
-    return total, good, failed, result, color
 
-checkmk_total, checkmk_ok, checkmk_bad, checkmk_text, checkmk_color = checkmk_local_summary()
+(checkmk_total, checkmk_ok, checkmk_bad, checkmk_text,
+ checkmk_color, spool_details) = checkmk_spool_report()
 
 # SMART / wearout / lifetime estimation
 # Lifetime estimate assumes the same wear-per-power-on-hour rate continues.
@@ -908,12 +903,28 @@ def smart_health(data, wear):
         return 'OK', 'green'
     return 'UNKNOWN', 'yellow'
 
-# Physical block devices; virtual ZFS zvol / dm excluded.
+# Physical block devices: avoid virtual ZFS / RAM / AMI devices.
 disks = []
-block = read_json(['lsblk', '-J', '-d', '-o', 'NAME,TYPE,MODEL,SERIAL'])
+block = read_json([
+    'lsblk', '-b', '-J', '-d', '-o',
+    'NAME,TYPE,MODEL,SERIAL,TRAN,SIZE'
+])
 for disk in block.get('blockdevices', []):
     name = str(disk.get('name') or '')
-    if disk.get('type') != 'disk' or name.startswith(('zd', 'loop', 'ram', 'nbd', 'rbd', 'dm-', 'zram')):
+    model_lsblk = str(disk.get('model') or '').strip()
+    try:
+        size_bytes = int(disk.get('size') or 0)
+    except (TypeError, ValueError):
+        size_bytes = 0
+    if disk.get('type') != 'disk' or name.startswith(
+        ('zd', 'loop', 'ram', 'nbd', 'rbd', 'dm-', 'zram')
+    ):
+        continue
+    if size_bytes <= 0:
+        continue
+    if model_lsblk.lower().startswith(
+        ('virtual floppy', 'virtual hdisk', 'virtual cdrom')
+    ):
         continue
     smart = read_json(['smartctl', '-a', '-j', f'/dev/{name}'], timeout=15)
     model = str(disk.get('model') or smart.get('model_name') or 'unknown').strip()
@@ -1045,7 +1056,18 @@ for text, color in ups_lines:
     row('UPS     : ', seg(text, color))
 
 section('SPOOL CHECKS')
-row('Spool Checks: ', seg(checkmk_text, checkmk_color))
+if not spool_details:
+    row(seg(checkmk_text, checkmk_color))
+else:
+    for check_name, age, expired in spool_details:
+        row(
+            seg(f'{check_name:<12}: ', 'cyan'),
+            seg(age + (' EXPIRED' if expired else ''),
+                'red' if expired else 'white')
+        )
+    # Fehler beim Lesen nicht stillschweigend verschweigen.
+    if 'nicht lesbar' in checkmk_text:
+        row(seg(checkmk_text, 'red'))
 
 # Datastores: zwei Spalten, nur aktive Datastores, voller Name und USED%.
 # 2 x 38 Zeichen = 76 Zeichen Innenbreite. Sehr lange Namen werden
